@@ -11,3 +11,6 @@ __pycache__/
 data/friends.json
 data/deleted.jsonl
 data/*.bak
+
+# 本机的 adb 路径与设备序列号
+config.json

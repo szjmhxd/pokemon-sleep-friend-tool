@@ -20,9 +20,10 @@ import time
 import numpy as np
 from PIL import Image
 
+import env
+
 # ---------------------------------------------------------------- 基础配置
 
-SERIAL = os.environ.get("PS_SERIAL", "192.168.2.44:5555")
 PKG = "jp.pokemon.pokemonsleep"
 ACTIVITY = "jp.pokemon.pokemonsleep/.commonutility.UnityPlayerActivity"
 
@@ -38,8 +39,20 @@ os.makedirs(SHOT_DIR, exist_ok=True)
 # ---------------------------------------------------------------- adb 封装
 
 
+def serial() -> str:
+    """当前设备。优先用 env 自检选中的那台。"""
+    s = (
+        env.SERIAL
+        or os.environ.get("PS_SERIAL")
+        or env.load_config().get("serial")
+    )
+    if not s:
+        raise RuntimeError("没有选定设备：先跑 python env.py 或 python app.py 做一次自检")
+    return s
+
+
 def adb(*args: str, binary: bool = False, timeout: int = 60):
-    cmd = ["adb", "-s", SERIAL, *args]
+    cmd = [env.ADB or "adb", "-s", serial(), *args]
     r = subprocess.run(cmd, capture_output=True, timeout=timeout)
     if binary:
         return r.stdout

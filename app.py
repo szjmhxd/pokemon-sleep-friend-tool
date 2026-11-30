@@ -16,6 +16,7 @@ import sys
 import time
 
 import add_friends as af
+import env
 import friends as fr
 import psleep as p
 import vision as v
@@ -44,16 +45,30 @@ def ensure_game() -> bool:
         out = p.shell("echo ok")
     except Exception as e:
         print(f"adb 不可用: {e}")
+        print("重新跑一次环境自检：python env.py")
         return False
     if "ok" not in out:
-        print("adb 无响应，检查连接")
+        print("adb 无响应，重新插拔或 adb connect 之后跑 python env.py")
         return False
+    print(f"设备     {p.serial()}")
     if not p.ensure_front():
         print("游戏不在前台，正在冷启动（约 40 秒）…", flush=True)
         if not p.force_restart():
-            print("启动失败")
+            print("启动失败：" + v.dump("boot-fail"))
             return False
     print("设备就绪", flush=True)
+    return True
+
+
+def boot() -> bool:
+    """启动前的环境自检：adb 有没有、设备连没连。"""
+    print()
+    hr("=")
+    print("  环境自检")
+    hr("=")
+    if not env.ensure():
+        print("\nadb 或设备没准备好。按上面的提示弄好后重新运行本程序。")
+        return False
     return True
 
 
@@ -68,7 +83,7 @@ def opt_clean() -> None:
 
     print("进入好友名单…", flush=True)
     if not fr.ensure_friend_list():
-        print("进不到好友名单，先手动确认游戏能点到社群研究 → 好友名單")
+        print("进不到好友名单。当前画面和识别结果已存到 data/logs/fail/")
         return
 
     print("开始扫描（每屏约 3 秒 OCR）…", flush=True)
@@ -165,7 +180,7 @@ def opt_apply(limit: int | None = None) -> None:
     if not ensure_game():
         return
     if not af.ensure_add_page():
-        print("进不到「用戶資訊＆追加好友」页")
+        print("进不到「用戶資訊＆追加好友」页。当前画面已存到 data/logs/fail/")
         return
     af.run(limit=limit)
 
@@ -251,9 +266,13 @@ def opt_records() -> None:
 
 
 def main() -> None:
-    if len(sys.argv) > 1:
+    interactive = len(sys.argv) == 1
+
+    if not interactive:
         cmd = sys.argv[1]
         extra = sys.argv[2] if len(sys.argv) > 2 else None
+        if env.ensure(interactive=False) is None:
+            return
         if cmd == "1":
             opt_clean()
             return
@@ -263,11 +282,17 @@ def main() -> None:
         if cmd == "3":
             opt_records()
             return
+        if cmd == "0":
+            return
+
+    if not boot():
+        return
 
     while True:
         print()
         hr("=")
         print("  Pokémon Sleep 好友工具")
+        print(f"  设备 {p.serial()}   adb {env.ADB}")
         hr("=")
         print("  1  清理 7 天以上未登录的好友")
         print("  2  批量发送好友申请")
