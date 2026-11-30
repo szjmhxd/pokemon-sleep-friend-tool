@@ -81,6 +81,7 @@ SKIP_LABEL = {
     "duplicate": "游戏说已申请过",
     "started": "已发过（上次中断）",
     "not_found": "查无此人",
+    "invalid": "代码不存在",
     "already_friend": "已是好友",
     "error": "失败过",
 }
@@ -104,8 +105,8 @@ def build_todo(targets, hist, include_started=False):
                 todo.append(c)
             else:
                 skipped[c] = "started"
-        elif st[-1] == "not_found":
-            skipped[c] = "not_found"
+        elif st[-1] in ("not_found", "invalid"):
+            skipped[c] = st[-1]
         elif st.count("error") >= MAX_ERROR_RETRY:
             skipped[c] = "error"
         else:
@@ -164,10 +165,33 @@ def ensure_add_page() -> bool:
     return False
 
 
-def type_code(code: str) -> None:
-    """逐字符输入。input text 一次发 12 位会掉字符。"""
+def read_input_box() -> str:
+    """读出弹窗输入框里的数字（去掉分隔符）。读不到返回空串。"""
+    for it in v.read():
+        t = re.sub(r"\D", "", it.norm)
+        if len(t) >= 8 and 380 < it.vy < 720:
+            return t
+    return ""
+
+
+def type_code(code: str, retries: int = 3) -> bool:
+    """逐字符输入并回读校验。
+
+    input text 一次发 12 位会掉字符；即使逐字符发，偶发丢一位也会让游戏
+    回「代碼不正確」，那条有效账号就被记成查无此人了（真实发生过）。
+    所以输完必须回读，不一致就清空重输。
+    """
     digits = re.sub(r"\D", "", code)
-    p.shell("; ".join(f"input text {d}; sleep 0.2" for d in digits))
+    for attempt in range(retries):
+        p.shell("input keyevent " + " ".join(["67"] * 16))
+        time.sleep(0.35)
+        p.shell("; ".join(f"input text {d}; sleep 0.2" for d in digits))
+        time.sleep(0.9)
+        got = read_input_box()
+        if got == digits:
+            return True
+        p.log(f"输入校验不一致：读到 {got or '空'}，应为 {digits}（第 {attempt + 1} 次）")
+    return False
 
 
 # ---------------------------------------------------------------- 单条申请
@@ -199,10 +223,12 @@ def apply_one(code: str, friend_names: set[str] | None = None) -> dict:
     time.sleep(1.4)
     p.tap(*XY["field"], what="输入框")
     time.sleep(1.2)
-    p.shell("input keyevent " + " ".join(["67"] * 16))
-    time.sleep(0.3)
-    type_code(code)
-    time.sleep(0.6)
+    if not type_code(code):
+        p.log("输入框里的代码始终对不上，放弃这条")
+        p.key(4)
+        time.sleep(1.0)
+        res["status"] = "error"
+        return res
     p.tap(*XY["confirm"], what="確定")
     time.sleep(1.6)
     p.tap(*XY["search"], what="搜尋")
@@ -228,12 +254,23 @@ def apply_one(code: str, friend_names: set[str] | None = None) -> dict:
     res["name"] = name or ""
 
     if not can_apply and not name:
+        # 游戏对「代码本身不存在」会弹「您輸入的研究者代碼不正確」，
+        # 和「这个代码查不到人」是两回事，但都不该再试，分开记
+        if v.find(items, r"不正[确確碓]|代[码碼]不|输入内容|輸入內容|代码错误"):
+            okk = v.find(items, r"^ok$")
+            if okk:
+                v.tap_item(okk, "OK 代码不正确")
+                time.sleep(1.2)
+            res["status"] = "invalid"
+            return res
+
         # 三种可能：真的查无此人 / 搜尋没点下去 / 结果页还没出来
         explicit = v.find(items, r"找不到|查无|没有找到|不存在|无此")
         still_input = v.find(items, r"^搜寻$|^搜尋$") is not None
         if explicit or not still_input:
             p.tap(*XY["close"], what="關閉")
             time.sleep(1.4)
+            v.dump(f"not-found-{code}")
             res["status"] = "not_found"
             return res
         p.log("搜尋没执行，按返回重来")
@@ -295,6 +332,7 @@ def print_status(targets, hist):
     started = [c for c in targets if c not in [] and "started" in hist.get(c, [])]
     started = [c for c in started if "sent" not in hist[c]]
     nf = [c for c in targets if hist.get(c) and hist[c][-1] == "not_found"]
+    inv = [c for c in targets if hist.get(c) and hist[c][-1] == "invalid"]
     dup = [c for c in targets if "duplicate" in hist.get(c, []) and "sent" not in hist.get(c, [])]
     rest = [c for c in targets if not hist.get(c)]
     print(f"目标总数 {len(targets)}")
@@ -302,6 +340,7 @@ def print_status(targets, hist):
     print(f"  游戏说已申请过     {len(dup)}")
     print(f"  中断待确认 started  {len(started)}  {started if started else ''}")
     print(f"  查无此人 not_found  {len(nf)}")
+    print(f"  代码不存在 invalid  {len(inv)}")
     print(f"  未处理              {len(rest)}")
 
 
@@ -355,6 +394,8 @@ def run(limit: int | None = None, include_started: bool = False) -> None:
             print(f"    -> 已是好友，跳过 {res['name']}", flush=True)
         elif st == "duplicate":
             print("    -> 这个代码之前申请过，游戏拒绝重发", flush=True)
+        elif st == "invalid":
+            print("    -> 代码不存在（游戏提示輸入不正確）", flush=True)
         elif st == "not_found":
             print("    -> 查无此人", flush=True)
         elif st == "lost":
@@ -370,6 +411,7 @@ def run(limit: int | None = None, include_started: bool = False) -> None:
 
     label = {"sent": "已送出", "already_friend": "已是好友",
              "duplicate": "游戏说已申请过", "not_found": "查无此人",
+             "invalid": "代码不存在",
              "error": "失败", "lost": "页面丢失"}
     print("\n" + "=" * 60)
     for k, n in stats.items():
