@@ -29,11 +29,17 @@ def hr(ch: str = "─", n: int = 60) -> None:
     print(ch * n, flush=True)
 
 
+_eof = False
+
+
 def ask(prompt: str, default: str = "") -> str:
+    """读一行输入。管道/重定向到结尾时记 _eof，主循环据此退出。"""
+    global _eof
     try:
         s = input(prompt).strip()
     except (EOFError, KeyboardInterrupt):
         print()
+        _eof = True
         return default
     return s or default
 
@@ -300,6 +306,9 @@ def main() -> None:
         print("  0  退出")
         hr()
         c = ask("请选择: ")
+        if _eof:
+            print("输入结束，退出")
+            return
         if c == "1":
             opt_clean()
         elif c == "2":
