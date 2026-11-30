@@ -1,0 +1,6 @@
+# 原始调试截图不纳入版本库
+shots/
+data/page.html
+data/_tmp.png
+__pycache__/
+*.pyc

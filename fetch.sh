@@ -1,0 +1,21 @@
+#!/bin/bash
+curl --url "https://www.fcswap.com/game/pokemon-sleep/" \
+-H "accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7" \
+-H "accept-language: zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6" \
+-H "cache-control: max-age=0" \
+-H "content-type: application/x-www-form-urlencoded" \
+-b "savedcode=1280-7564-4597; _ga=GA1.1.1199894914.1796010034; __gads=ID=391a51dd6b0d630a:T=1796010035:RT=1796010035:S=ALNI_MYZQZGYdOJ8UaY-CfUlYHIAQ5X-zA; __gpi=UID=000015f3a1b744dd:T=1796010035:RT=1796010035:S=ALNI_MbsL2tRk2MfjVUOyqPw75FeyJZy-w; __eoi=ID=550935459fe52e6d:T=1796010035:RT=1796010035:S=AA-AfjY99ckBV4_zEgEH2bueIo1d; _ga_QWEGDTHRD9=GS2.1.s1796010034\$o1\$g1\$t1796010079\$j15\$l0\$h0" \
+-H "origin: https://www.fcswap.com" \
+-H "priority: u=0, i" \
+-H "referer: https://www.fcswap.com/game/pokemon-sleep/" \
+-H "sec-ch-ua: \"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Microsoft Edge\";v=\"158\"" \
+-H "sec-ch-ua-mobile: ?0" \
+-H "sec-ch-ua-platform: \"Windows\"" \
+-H "sec-fetch-dest: document" \
+-H "sec-fetch-mode: navigate" \
+-H "sec-fetch-site: same-origin" \
+-H "sec-fetch-user: ?1" \
+-H "upgrade-insecure-requests: 1" \
+-H "user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0" \
+--data-raw "code=1280-7564-4597&submit=" \
+-s -o data/page.html -w "HTTP %{http_code} size=%{size_download}\n"
