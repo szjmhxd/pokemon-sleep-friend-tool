@@ -39,8 +39,12 @@ XY = {
 }
 
 
-def load_done() -> set[str]:
-    done = set()
+def load_history() -> dict[str, list[str]]:
+    """code -> 依次出现过的状态列表。
+
+    started 是「即将点申請」的预写记录，sent 是确认成功。
+    """
+    hist: dict[str, list[str]] = {}
     if os.path.exists(LOG):
         with open(LOG, "r", encoding="utf-8") as f:
             for line in f:
@@ -48,10 +52,11 @@ def load_done() -> set[str]:
                 if not line:
                     continue
                 try:
-                    done.add(json.loads(line)["code"])
+                    row = json.loads(line)
+                    hist.setdefault(row["code"], []).append(row["status"])
                 except Exception:
                     pass
-    return done
+    return hist
 
 
 def record(code: str, status: str, extra: dict | None = None):
@@ -60,6 +65,8 @@ def record(code: str, status: str, extra: dict | None = None):
         row.update(extra)
     with open(LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
     p.log(f"记录 {code} -> {status}")
 
 
@@ -92,32 +99,35 @@ def apply_one(code: str) -> str:
             return "lost"
 
     p.tap(*XY["btn_enter_code"], what="輸入研究者代碼")
-    time.sleep(1.9)
+    time.sleep(1.7)
     p.tap(*XY["field"], what="輸入框")
-    time.sleep(1.3)
+    time.sleep(1.2)
     type_code(code)
-    time.sleep(0.7)
+    time.sleep(0.5)
     p.tap(*XY["btn_confirm"], what="確定")
-    time.sleep(1.6)
+    time.sleep(1.4)
 
     # 確認后弹窗应回到常规态（搜尋按钮可见）。若键盘还挡着就再点一次確定
     s = p.shot()
     if p.find("btn_search_tpl", s, span=10, threshold=6) is None:
         p.tap(*XY["btn_confirm"], what="確定重试")
-        time.sleep(1.6)
+        time.sleep(1.4)
         s = p.shot()
 
     p.tap(*XY["btn_search"], what="搜尋")
-    time.sleep(3.4)
+    time.sleep(2.8)
 
     s = p.shot()
     if p.find("apply_btn", s, span=24, threshold=8):
+        # 点「申請」之前先把意图落盘：万一进程在这一步被 kill，
+        # 下次启动就知道这条可能已经发出去了，不会盲目重发。
+        record(code, "started")
         p.tap(*XY["btn_apply"], what="申請")
-        time.sleep(2.8)
+        time.sleep(2.4)
         s2 = p.shot()
         if p.find("ok_btn", s2, span=40, threshold=8):
             p.tap(*XY["btn_ok"], what="OK 傳送成功")
-            time.sleep(1.4)
+            time.sleep(1.2)
         return "sent"
 
     if p.find("btn_search_tpl", s, span=10, threshold=6):
@@ -131,9 +141,58 @@ def apply_one(code: str) -> str:
     return "not_found"
 
 
+MAX_ERROR_RETRY = 2
+
+
+def build_todo(targets: list[str], hist: dict[str, list[str]],
+               include_started: bool = False) -> tuple[list[str], dict[str, str]]:
+    """按历史记录决定这一轮要发哪些。
+
+    sent / started 都视为已处理（started 保守跳过，避免重复申请）；
+    not_found 说明代码在游戏里查不到人，重试无意义，跳过；
+    error 允许再试 MAX_ERROR_RETRY 次。
+    """
+    todo: list[str] = []
+    skipped: dict[str, str] = {}
+    for c in targets:
+        st = hist.get(c, [])
+        if not st:
+            todo.append(c)
+            continue
+        if "sent" in st:
+            skipped[c] = "sent"
+        elif "started" in st:
+            if include_started:
+                todo.append(c)
+            else:
+                skipped[c] = "started（中断，需人工确认）"
+        elif st[-1] == "not_found":
+            skipped[c] = "not_found（查无此人）"
+        elif st.count("error") >= MAX_ERROR_RETRY:
+            skipped[c] = f"error（已重试 {st.count('error')} 次）"
+        else:
+            todo.append(c)
+    return todo, skipped
+
+
+def print_status(targets: list[str], hist: dict[str, list[str]]) -> None:
+    done = [c for c in targets if "sent" in hist.get(c, [])]
+    started = [c for c in targets if c not in done and "started" in hist.get(c, [])]
+    err = [c for c in targets if "error" in hist.get(c, []) and c not in done]
+    nf = [c for c in targets if hist.get(c, []) and hist[c][-1] == "not_found"]
+    rest = [c for c in targets if not hist.get(c)]
+    print(f"目标总数 {len(targets)}")
+    print(f"  已发送 sent      {len(done)}")
+    print(f"  中断待确认 started {len(started)}   {started if started else ''}")
+    print(f"  失败 error       {len(err)}   {err if err else ''}")
+    print(f"  查无此人 not_found {len(nf)}   {nf if nf else ''}")
+    print(f"  未处理           {len(rest)}")
+
+
 def main(argv):
     limit = None
     start = 0
+    include_started = "--include-started" in argv
     for i, a in enumerate(argv):
         if a == "--limit":
             limit = int(argv[i + 1])
@@ -143,14 +202,23 @@ def main(argv):
     with open(CODES, "r", encoding="utf-8") as f:
         data = json.load(f)
     targets = data["targets"]
-    done = load_done()
-    todo = [c for c in targets if c not in done]
+    hist = load_history()
+
+    if "--status" in argv:
+        print_status(targets, hist)
+        return
+
+    log_path = p.init_log("run")
+    p.log(f"日志: {log_path}")
+
+    todo, skipped = build_todo(targets, hist, include_started)
     if start:
         todo = todo[start:]
     if limit:
         todo = todo[:limit]
 
-    p.log(f"待处理 {len(todo)} 条（已完成 {len(done)}）")
+    n_sent = sum(1 for c in targets if "sent" in hist.get(c, []))
+    p.log(f"待处理 {len(todo)} 条（已发送 {n_sent}，跳过 {len(skipped)}）")
     stats: dict[str, int] = {}
     for i, code in enumerate(todo, 1):
         p.log(f"--- [{i}/{len(todo)}] {code}")
