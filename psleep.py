@@ -119,8 +119,36 @@ def text(s: str):
     shell(f'input text "{s}"')
 
 
+# ---------------------------------------------------------------- 日志
+#
+# 每行同时写屏幕、data/logs/latest.log（覆盖，方便 tail -f）和带时间戳的归档。
+# 用行缓冲，进程被 kill 也不会把最后几行吞在缓冲区里。
+
+LOG_DIR = os.path.join(HERE, "data", "logs")
+os.makedirs(LOG_DIR, exist_ok=True)
+
+_log_files: list = []
+
+
+def init_log(tag: str = "run") -> str:
+    for fh in _log_files:
+        try:
+            fh.close()
+        except Exception:
+            pass
+    _log_files.clear()
+    latest = os.path.join(LOG_DIR, "latest.log")
+    arch = os.path.join(LOG_DIR, f"{tag}-{time.strftime('%Y%m%d-%H%M%S')}.log")
+    for path in (latest, arch):
+        _log_files.append(open(path, "w", encoding="utf-8", buffering=1))
+    return arch
+
+
 def log(msg: str):
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    print(line, flush=True)
+    for fh in _log_files:
+        fh.write(line + "\n")
 
 
 # ---------------------------------------------------------------- 模板匹配

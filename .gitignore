@@ -2,5 +2,8 @@
 shots/
 data/page.html
 data/_tmp.png
+# 运行日志（含设备操作细节）只留本地
+data/logs/
+data/*.log
 __pycache__/
 *.pyc
