@@ -78,6 +78,7 @@ def record(code: str, status: str, extra: dict | None = None):
 
 SKIP_LABEL = {
     "sent": "已发过",
+    "duplicate": "游戏说已申请过",
     "started": "已发过（上次中断）",
     "not_found": "查无此人",
     "already_friend": "已是好友",
@@ -94,6 +95,8 @@ def build_todo(targets, hist, include_started=False):
             continue
         if "sent" in st:
             skipped[c] = "sent"
+        elif "duplicate" in st:
+            skipped[c] = "duplicate"
         elif "already_friend" in st:
             skipped[c] = "already_friend"
         elif "started" in st:
@@ -115,29 +118,49 @@ def build_todo(targets, hist, include_started=False):
 
 def on_add_page(items=None) -> bool:
     items = items or v.read()
-    return v.find(items, r"^输入研究者代码$") is not None
+    # 标题读到过「用餐&追加好友」，输入框也可能被读成「輸入研究者代碼」，
+    # 所以只要出现「输入研究者代码」或「追加好友 + 研究者代码」就算到位
+    return v.kind(items) == "add"
 
 
 def ensure_add_page() -> bool:
-    """从任意界面走到「用戶資訊＆追加好友」页。"""
+    """从任意界面走到「用戶資訊＆追加好友」页。
+
+    两次真机翻车都在这里：
+    1. 点了图标后页面还在加载（只剩标题和返回），旧代码 2.4 秒就判定失败，
+       于是返回社群研究、再点一次，来回循环；
+    2. 点了图标其实进了好友名單，旧代码仍然当社群研究继续点同一个坐标。
+    现在点完先等页面稳定，再按认出来的页面决定下一步。
+    """
     items = v.read()
-    if v.find(items, r"^输入研究者代码$"):
+    k = v.kind(items)
+    if k == "dialog":
+        v.dismiss_modal(items)
+        items = v.read()
+        k = v.kind(items)
+    if k == "add":
         p.log("已在追加好友页")
         return True
 
+    if k == "friends":
+        v.tap_text([r"^返回$"], what="返回社群研究", retries=1)
+        time.sleep(1.8)
+
     if not fr.goto_community():
-        p.log("进不到社群研究页")
+        v.dump("add-community-unreachable")
         return False
 
-    for _ in range(3):
-        # 右上角两个图标：左边是「追加好友」，右边是「好友名單」
-        p.tap(365, 113, what="追加好友图标")
-        time.sleep(2.4)
-        if on_add_page():
+    for attempt in range(3):
+        p.tap(*fr.COMM_ICON_ADD, what="追加好友图标")
+        got = v.wait_kind({"add", "friends", "community"})
+        if got == "add":
             p.log("已进入追加好友页")
             return True
-        fr.goto_community()
-    p.log("进不到追加好友页")
+        p.log(f"点追加好友图标后落在「{v.KIND_LABEL.get(got, got)}」")
+        if got != "community" and not fr.goto_community():
+            break
+
+    v.dump("add-page-unreachable")
     return False
 
 
@@ -186,14 +209,38 @@ def apply_one(code: str, friend_names: set[str] | None = None) -> dict:
     time.sleep(3.4)
 
     s = p.shot()
-    name, level = read_result_card(v.read(s))
-    res["name"] = name or ""
+    items = v.read(s)
+    name, level = read_result_card(items)
     can_apply = p.find("apply_btn", s, span=24, threshold=8) is not None
 
+    # 结果页偶尔加载慢，一次判定失败就记「查无此人」会把好代码永久拉黑，
+    # 所以再多看几眼。
+    for _ in range(2):
+        if can_apply or name:
+            break
+        time.sleep(2.0)
+        s = p.shot()
+        items = v.read(s)
+        n2, _ = read_result_card(items)
+        name = name or n2
+        can_apply = p.find("apply_btn", s, span=24, threshold=8) is not None
+
+    res["name"] = name or ""
+
     if not can_apply and not name:
-        p.tap(*XY["close"], what="關閉")
-        time.sleep(1.4)
-        res["status"] = "not_found"
+        # 三种可能：真的查无此人 / 搜尋没点下去 / 结果页还没出来
+        explicit = v.find(items, r"找不到|查无|没有找到|不存在|无此")
+        still_input = v.find(items, r"^搜寻$|^搜尋$") is not None
+        if explicit or not still_input:
+            p.tap(*XY["close"], what="關閉")
+            time.sleep(1.4)
+            res["status"] = "not_found"
+            return res
+        p.log("搜尋没执行，按返回重来")
+        p.key(4)
+        time.sleep(1.2)
+        v.dump("search-not-executed")
+        res["status"] = "error"
         return res
 
     if name and friend_names and v.norm(name) in friend_names:
@@ -208,10 +255,34 @@ def apply_one(code: str, friend_names: set[str] | None = None) -> dict:
     time.sleep(2.6)
 
     s2 = p.shot()
-    ok = v.find(v.read(s2), r"^ok$")
+    items2 = v.read(s2)
+    ok = v.find(items2, r"^ok$")
+
+    # 实测两种回执，文案不同：
+    #   成功     「傳送成功」/「已送出好友申請」
+    #   重复     「輸入錯誤」/「這是已經傳送過好友申請的代碼」
+    # 也就是说重复申请由服务端拦着，发不出去，本地的防重只是省时间。
+    if v.find(items2, r"成功|已送出"):
+        if ok:
+            v.tap_item(ok, "OK 傳送成功")
+            time.sleep(1.4)
+        res["status"] = "sent"
+        return res
+
+    if v.find(items2, r"传送过|傳送過|送过好友|已.{0,3}送.{0,3}申请.*代码|的代[码碼]"):
+        p.log("游戏提示：这个代码已经申请过")
+        if ok:
+            v.tap_item(ok, "OK 已经申请过")
+            time.sleep(1.2)
+        res["status"] = "duplicate"
+        return res
+
+    # 两种回执都没读到：申请已经点下去了，保守按已发送记录，另存现场
+    p.log("没读到传送结果提示，仍然按已发送记录（记录里有 started 可核对）")
     if ok:
-        v.tap_item(ok, "OK 傳送成功")
-        time.sleep(1.4)
+        v.tap_item(ok, "OK")
+        time.sleep(1.2)
+    v.dump("apply-no-receipt")
     res["status"] = "sent"
     return res
 
@@ -224,9 +295,11 @@ def print_status(targets, hist):
     started = [c for c in targets if c not in [] and "started" in hist.get(c, [])]
     started = [c for c in started if "sent" not in hist[c]]
     nf = [c for c in targets if hist.get(c) and hist[c][-1] == "not_found"]
+    dup = [c for c in targets if "duplicate" in hist.get(c, []) and "sent" not in hist.get(c, [])]
     rest = [c for c in targets if not hist.get(c)]
     print(f"目标总数 {len(targets)}")
     print(f"  已发送 sent        {done}")
+    print(f"  游戏说已申请过     {len(dup)}")
     print(f"  中断待确认 started  {len(started)}  {started if started else ''}")
     print(f"  查无此人 not_found  {len(nf)}")
     print(f"  未处理              {len(rest)}")
@@ -280,6 +353,8 @@ def run(limit: int | None = None, include_started: bool = False) -> None:
             print(f"    -> 已送出 {res['name']}", flush=True)
         elif st == "already_friend":
             print(f"    -> 已是好友，跳过 {res['name']}", flush=True)
+        elif st == "duplicate":
+            print("    -> 这个代码之前申请过，游戏拒绝重发", flush=True)
         elif st == "not_found":
             print("    -> 查无此人", flush=True)
         elif st == "lost":
@@ -294,7 +369,8 @@ def run(limit: int | None = None, include_started: bool = False) -> None:
         time.sleep(random.uniform(0.6, 1.2))
 
     label = {"sent": "已送出", "already_friend": "已是好友",
-             "not_found": "查无此人", "error": "失败", "lost": "页面丢失"}
+             "duplicate": "游戏说已申请过", "not_found": "查无此人",
+             "error": "失败", "lost": "页面丢失"}
     print("\n" + "=" * 60)
     for k, n in stats.items():
         print(f"  {label.get(k, k):8s} {n} 条")
@@ -310,6 +386,10 @@ def main(argv):
         with open(CODES, "r", encoding="utf-8") as f:
             targets = json.load(f)["targets"]
         print_status(targets, load_history())
+        return
+    import env
+
+    if env.ensure() is None:
         return
     p.init_log("apply")
     run(limit=limit, include_started="--include-started" in argv)
