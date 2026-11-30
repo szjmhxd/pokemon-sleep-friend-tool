@@ -30,6 +30,10 @@ DELETED = os.path.join(HERE, "data", "deleted.jsonl")
 # 「狀態」按钮中心相对状态文字的纵向偏移（物理像素，实测 107）
 BUTTON_DY = 107
 
+# 社群研究页右上角两个图标（视图坐标）
+COMM_ICON_ADD = (365, 113)   # 左：追加好友
+COMM_ICON_LIST = (446, 112)  # 右：好友名單
+
 STATUS_RX = re.compile(r"(\d+)\s*天\s*(以内|以前)|(\d+)\s*个?月\s*以前|尚未|今天|昨天|小时前")
 
 
@@ -117,11 +121,6 @@ def scan_page(s: p.Shot | None = None) -> list[Row]:
     return rows
 
 
-def on_community(items=None) -> bool:
-    items = items or v.read()
-    return v.find(items, r"社群研究") is not None and v.find(items, r"最近收到|研究更新|排序") is not None
-
-
 def dismiss_exit_dialog(items=None) -> bool:
     """主页连按 BACK 会弹「確定要結束應用程式？」，这里顺手取消掉。"""
     items = items or v.read()
@@ -133,53 +132,82 @@ def dismiss_exit_dialog(items=None) -> bool:
 
 
 def goto_community() -> bool:
-    """回到社群研究页（好友名單 / 追加好友两个入口都从这里进）。"""
-    items = v.read()
-    if on_community(items):
+    """回到社群研究页（好友名單 / 追加好友两个入口都从这里进）。
+
+    以前是「不是社群研究就按返回」，页面一多就绕不出来：在追加好友页按返回
+    到社群研究，再被当成未知页继续按返回，直接退回主页甚至睡眠统计。
+    现在每步先认页面，再决定按返回还是走菜单。
+    """
+    if v.kind() == "community":
         return True
+
     for _ in range(5):
         items = v.read()
-        if on_community(items):
+        k = v.kind(items)
+        p.log(f"当前页面：{v.KIND_LABEL.get(k, k)}")
+        if k == "community":
             return True
-        if dismiss_exit_dialog(items):
+
+        if k == "dialog":
+            v.dismiss_modal(items)
             continue
-        if p.on_home():
+
+        if k == "home":
             p.tap(*p.HOME_MENU, what="选单")
             time.sleep(2.4)
-            v.tap_text([r"^社群研究$"], what="社群研究")
-            time.sleep(2.6)
             continue
+
+        if k == "menu":
+            # 主选单九宫格里点「社群研究」
+            v.tap_text([r"^社群研究$"], what="社群研究", retries=2)
+            time.sleep(1.8)
+            continue
+
+        if dismiss_exit_dialog(items):
+            continue
+
+        # 好友名单 / 追加好友 / 其他页：都只有「返回」一条路
         back = v.find(items, r"^返回$")
         if back:
             v.tap_item(back, "返回")
         else:
             p.key(4)
         time.sleep(1.8)
-    return on_community()
+
+    p.log("导航绕不出来，冷启动重进游戏")
+    if not p.force_restart():
+        return False
+    p.tap(*p.HOME_MENU, what="选单")
+    time.sleep(2.4)
+    v.tap_text([r"^社群研究$"], what="社群研究", retries=2)
+    time.sleep(1.8)
+    return v.kind() == "community"
 
 
-def ensure_friend_list(max_wait: int = 30) -> bool:
+def ensure_friend_list() -> bool:
     """从任意界面走到好友名单。"""
     items = v.read()
-    if v.find(items, r"等待同意"):
+    if v.kind(items) == "friends":
         p.log("已在好友名单")
         return True
 
     if not goto_community():
-        p.log("进不去社群研究页")
+        v.dump("community-unreachable")
         return False
 
     for attempt in range(3):
-        items = v.read()
-        if v.find(items, r"等待同意"):
-            p.log("已在好友名单")
+        # 右上角两个图标：左=追加好友，右=好友名單
+        p.tap(*COMM_ICON_LIST, what="好友名單图标")
+        got = v.wait_kind({"friends", "add", "community"})
+        if got == "friends":
+            p.log("已进入好友名单")
             return True
-        # 右上角两个图标：左边是「追加好友」，右边是「好友名單」
-        p.tap(446, 112, what="好友名單图标")
-        time.sleep(2.4)
-    ok = v.find(v.read(), r"等待同意") is not None
-    p.log(f"好友名单: {'已进入' if ok else '未进入'}")
-    return ok
+        p.log(f"点好友名單图标后落在「{v.KIND_LABEL.get(got, got)}」")
+        if got != "community" and not goto_community():
+            break
+
+    v.dump("friend-list-unreachable")
+    return False
 
 
 def scan_all(max_pages: int = 12) -> list[Row]:
@@ -354,6 +382,10 @@ def summarize(rows: list[Row]) -> None:
 if __name__ == "__main__":
     import sys
 
+    import env
+
+    if env.ensure() is None:
+        raise SystemExit("adb 或设备没准备好")
     p.init_log("friends")
     cmd = sys.argv[1] if len(sys.argv) > 1 else "scan"
     if not ensure_friend_list():
