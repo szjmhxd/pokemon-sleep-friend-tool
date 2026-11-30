@@ -36,14 +36,29 @@ LOG = os.path.join(HERE, "data", "sent.jsonl")
 
 MAX_ERROR_RETRY = 2
 
-# 弹窗内的固定坐标（视图坐标 500x1088）。这几个位置逐帧稳定。
+# 实测布局（视图坐标 500x1088）
+#
+# 「用餐&追加好友」页本身只有两个按钮：讀取二維條碼 y≈699、
+# 輸入研究者代碼 y≈779。点后者弹出「搜尋用戶」对话框，输入框在 y≈534，
+# 取消 y≈656 / 搜尋 y≈656。键盘弹起后这两颗按钮被键盘盖住，必须先按
+# 输入法的「確定」把键盘收掉。
 XY = {
-    "field": (242, 534),     # 彈窗輸入框
-    "confirm": (435, 624),   # 键盘弹起时的「確定」
-    "search": (357, 655),    # 「搜尋」（OCR 常读丢，所以写死）
-    "apply": (401, 533),     # 搜尋結果的「申請」
-    "close": (250, 662),     # 搜尋結果的「關閉」
+    "entry": (250, 779),     # 追加好友页「輸入研究者代碼」按钮
+    "field": (242, 534),     # 弹窗输入框
+    "ime_done": (434, 624),  # 输入法自带的「確定」（收键盘，不提交）
+    "search": (357, 656),    # 弹窗「搜尋」
+    "cancel": (143, 656),    # 弹窗「取消」
+    "apply": (401, 533),     # 搜尋結果卡片的「申請」
+    "close": (250, 662),     # 搜尋结果页「關閉」/ 无结果时的关闭
+    "ok": (250, 610),        # 回执弹窗的 OK
 }
+
+# 输入框文字所在区域（视图坐标）。只 OCR 这一小块，避免把背后自己的
+# 「您的研究者代碼 1280-7564-4597」读成输入内容。
+FIELD_BOX = (40, 500, 460, 575)
+
+# 数字键 KEYCODE_0..9 = 7..16
+KEYCODE = {str(d): 7 + d for d in range(10)}
 
 
 # ---------------------------------------------------------------- 记录
@@ -119,9 +134,8 @@ def build_todo(targets, hist, include_started=False):
 
 def on_add_page(items=None) -> bool:
     items = items or v.read()
-    # 标题读到过「用餐&追加好友」，输入框也可能被读成「輸入研究者代碼」，
-    # 所以只要出现「输入研究者代码」或「追加好友 + 研究者代码」就算到位
-    return v.kind(items) == "add"
+    # 输入弹窗叠在追加好友页上，也算在这一页
+    return v.kind(items) in ("add", "add_dialog")
 
 
 def ensure_add_page() -> bool:
@@ -135,6 +149,12 @@ def ensure_add_page() -> bool:
     """
     items = v.read()
     k = v.kind(items)
+    if k == "add_dialog":
+        # 上一条中断留下的弹窗，按返回收掉（返回只关弹窗，不会退页面）
+        p.key(4)
+        time.sleep(1.2)
+        items = v.read()
+        k = v.kind(items)
     if k == "dialog":
         v.dismiss_modal(items)
         items = v.read()
@@ -165,32 +185,135 @@ def ensure_add_page() -> bool:
     return False
 
 
-def read_input_box() -> str:
-    """读出弹窗输入框里的数字（去掉分隔符）。读不到返回空串。"""
-    for it in v.read():
-        t = re.sub(r"\D", "", it.norm)
-        if len(t) >= 8 and 380 < it.vy < 720:
-            return t
-    return ""
+# ---------------------------------------------------------------- 输入弹窗
+
+
+def open_dialog(retries: int = 3) -> bool:
+    """点「輸入研究者代碼」把「搜尋用戶」弹窗打开。
+
+    这一步以前靠点文字「输入研究者代码」，OCR 把繁简读花就直接点空，
+    弹窗根本没开，后面所有输入都落在页面空白处。现在按固定坐标点按钮，
+    再用弹窗自己的特征（研究者代碼标签＋取消按钮）确认真的开了。
+    """
+    items = v.read()
+    if keyboard_up(items):
+        # 上一条留下的键盘，先收掉，否则后面点的坐标全落在键盘上
+        hide_keyboard()
+        items = v.read()
+    if v.kind(items) == "add_dialog":
+        return True
+    for attempt in range(retries):
+        p.tap(*XY["entry"], what="輸入研究者代碼按钮")
+        time.sleep(1.6)
+        if v.wait_kind({"add_dialog"}, timeout=4.0) == "add_dialog":
+            p.log("输入弹窗已打开")
+            return True
+        p.log(f"点完没看到输入弹窗（第 {attempt + 1} 次）")
+        # 落点不确定：可能是没开，也可能是弹在别处又关了。返回一次收干净。
+        p.key(4)
+        time.sleep(1.2)
+    v.dump("add-dialog-unopen")
+    return False
+
+
+def close_dialog() -> None:
+    """关掉输入弹窗并回到追加好友页。键盘弹起时「取消」被盖住，用返回键。"""
+    for _ in range(2):
+        if v.kind() != "add_dialog":
+            return
+        p.key(4)
+        time.sleep(1.2)
+    if v.kind() == "add_dialog":
+        p.tap(*XY["cancel"], what="取消")
+        time.sleep(1.2)
+
+
+def field_text(s: p.Shot | None = None) -> str:
+    """只读输入框那一块，返回纯数字（去掉游戏自动加的横线）。"""
+    s = s or p.shot()
+    return re.sub(r"\D", "", v.read_text(s, *FIELD_BOX))
 
 
 def type_code(code: str, retries: int = 3) -> bool:
-    """逐字符输入并回读校验。
+    """在弹窗里输入 12 位代码并回读校验。
 
-    input text 一次发 12 位会掉字符；即使逐字符发，偶发丢一位也会让游戏
-    回「代碼不正確」，那条有效账号就被记成查无此人了（真实发生过）。
-    所以输完必须回读，不一致就清空重输。
+    两个坑：
+    1. `input text 123456789012` 会被输入法吞字符（实测 12 位只进 8~10 位），
+       必须用数字键 KEYCODE_0..9 一个一个发；
+    2. 回读不能读整屏——追加好友页上写着「您的研究者代碼 1280-7564-4597」，
+       按「屏上 12 位数字」去找会永远读到自己的代码，判定输入失败。
     """
     digits = re.sub(r"\D", "", code)
     for attempt in range(retries):
-        p.shell("input keyevent " + " ".join(["67"] * 16))
-        time.sleep(0.35)
-        p.shell("; ".join(f"input text {d}; sleep 0.2" for d in digits))
-        time.sleep(0.9)
-        got = read_input_box()
+        if not open_dialog():
+            return False
+        p.tap(*XY["field"], what="输入框")
+        time.sleep(1.1)
+
+        left = field_text()
+        if left == digits:
+            # 上次中断时已经输好了，直接用
+            return True
+        if left:
+            # 不是空框，说明还留着上次的字符；返回键关掉重开一个干净的
+            p.log(f"输入框里还有 {left}，关掉重开")
+            close_dialog()
+            continue
+
+        for d in digits:
+            p.shell(f"input keyevent {KEYCODE[d]}")
+            time.sleep(0.07)
+        time.sleep(0.8)
+
+        got = field_text()
         if got == digits:
             return True
         p.log(f"输入校验不一致：读到 {got or '空'}，应为 {digits}（第 {attempt + 1} 次）")
+        close_dialog()
+    return False
+
+
+def keyboard_up(items=None) -> bool:
+    """键盘在不在。看输入法底排的空格键，比看页面特征可靠。"""
+    items = items or v.read()
+    return v.find(items, r"^空格$|^符號$|^符号$") is not None
+
+
+def hide_keyboard() -> bool:
+    """收起键盘，让弹窗的「取消 / 搜尋」重新露出来。
+
+    返回键不能用来收键盘：这个弹窗会自己吃掉返回键，直接把对话框关掉。
+    输入法自带的那颗「確定」只提交输入、不触发搜索，正合适。
+
+    注意：键盘弹起时「取消」被盖住，此时整页特征看起来跟追加好友页一样，
+    所以这里必须先用键盘特征判断，不能拿页面种类当「弹窗已关」。
+    """
+    for _ in range(3):
+        items = v.read()
+        if not keyboard_up(items):
+            return v.kind(items) == "add_dialog"
+        it = v.find(items, r"^确定$|^確定$")
+        if it and it.vy > 560:
+            v.tap_item(it, "键盘確定")
+        else:
+            p.tap(*XY["ime_done"], what="键盘確定（收键盘）")
+        time.sleep(1.0)
+    return False
+
+
+def submit_search() -> bool:
+    """收键盘 + 点「搜尋」。返回搜索是否真的发出去。"""
+    if not hide_keyboard():
+        return False
+    for i in range(2):
+        items = v.read()
+        if v.kind(items) != "add_dialog":
+            return True
+        p.tap(*XY["search"], what="搜尋")
+        time.sleep(2.6)
+        if v.kind() != "add_dialog":
+            return True
+        p.log(f"搜尋 没反应（第 {i + 1} 次）")
     return False
 
 
@@ -205,7 +328,7 @@ def read_result_card(items=None):
         t = v.norm(it.text)
         if 110 < it.vx < 330 and 480 < it.vy < 545 and re.fullmatch(r"\d{1,3}", t):
             level = t
-        if 110 < it.vx < 330 and 530 < it.vy < 600 and it.score >= 0.5:
+        if 110 < it.vx < 330 and 530 < it.vy < 600 and it.score >= 0.45:
             if not re.fullmatch(r"[\d\s]+", t):
                 name = it.text
     return name, level
@@ -214,30 +337,31 @@ def read_result_card(items=None):
 def apply_one(code: str, friend_names: set[str] | None = None) -> dict:
     """发一条申请。返回 {"status": ..., "name": ...}"""
     res = {"status": "error", "name": ""}
-    if not on_add_page():
+    items = v.read()
+    k = v.kind(items)
+    if k not in ("add", "add_dialog"):
         if not ensure_add_page():
             res["status"] = "lost"
             return res
+    elif k == "add_dialog":
+        close_dialog()
 
-    v.tap_text([r"^输入研究者代码$"], what="輸入研究者代碼", retries=2)
-    time.sleep(1.4)
-    p.tap(*XY["field"], what="输入框")
-    time.sleep(1.2)
     if not type_code(code):
         p.log("输入框里的代码始终对不上，放弃这条")
-        p.key(4)
-        time.sleep(1.0)
+        close_dialog()
         res["status"] = "error"
         return res
-    p.tap(*XY["confirm"], what="確定")
-    time.sleep(1.6)
-    p.tap(*XY["search"], what="搜尋")
-    time.sleep(3.4)
+
+    if not submit_search():
+        v.dump(f"search-fail-{code}")
+        close_dialog()
+        res["status"] = "error"
+        return res
 
     s = p.shot()
     items = v.read(s)
     name, level = read_result_card(items)
-    can_apply = p.find("apply_btn", s, span=24, threshold=8) is not None
+    can_apply = p.find("apply_btn", s, span=40, threshold=12) is not None
 
     # 结果页偶尔加载慢，一次判定失败就记「查无此人」会把好代码永久拉黑，
     # 所以再多看几眼。
@@ -249,7 +373,7 @@ def apply_one(code: str, friend_names: set[str] | None = None) -> dict:
         items = v.read(s)
         n2, _ = read_result_card(items)
         name = name or n2
-        can_apply = p.find("apply_btn", s, span=24, threshold=8) is not None
+        can_apply = p.find("apply_btn", s, span=40, threshold=12) is not None
 
     res["name"] = name or ""
 
@@ -260,7 +384,7 @@ def apply_one(code: str, friend_names: set[str] | None = None) -> dict:
             okk = v.find(items, r"^ok$")
             if okk:
                 v.tap_item(okk, "OK 代码不正确")
-                time.sleep(1.2)
+                time.sleep(1.6)
             res["status"] = "invalid"
             return res
 
@@ -289,7 +413,7 @@ def apply_one(code: str, friend_names: set[str] | None = None) -> dict:
 
     record(code, "started")  # 点申請之前先落盘
     p.tap(*XY["apply"], what="申請")
-    time.sleep(2.6)
+    time.sleep(3.0)
 
     s2 = p.shot()
     items2 = v.read(s2)
@@ -297,12 +421,12 @@ def apply_one(code: str, friend_names: set[str] | None = None) -> dict:
 
     # 实测两种回执，文案不同：
     #   成功     「傳送成功」/「已送出好友申請」
-    #   重复     「輸入錯誤」/「這是已經傳送過好友申請的代碼」
+    #   重复     「是已經傳送過好友申請的代碼」
     # 也就是说重复申请由服务端拦着，发不出去，本地的防重只是省时间。
     if v.find(items2, r"成功|已送出"):
         if ok:
             v.tap_item(ok, "OK 傳送成功")
-            time.sleep(1.4)
+            time.sleep(1.6)
         res["status"] = "sent"
         return res
 
@@ -310,8 +434,18 @@ def apply_one(code: str, friend_names: set[str] | None = None) -> dict:
         p.log("游戏提示：这个代码已经申请过")
         if ok:
             v.tap_item(ok, "OK 已经申请过")
-            time.sleep(1.2)
+            time.sleep(1.4)
         res["status"] = "duplicate"
+        return res
+
+    # 好友数 / 申请数到顶时游戏会直接拒绝，这时候继续发剩下的代码
+    # 只会把一批好账号浪费成 'sent'，所以单独记一个状态让上层停下。
+    if v.find(items2, r"上限|已满|已滿|無法再|无法再|数量已达"):
+        p.log("游戏提示：好友或申请数量已达上限")
+        if ok:
+            v.tap_item(ok, "OK 数量上限")
+            time.sleep(1.4)
+        res["status"] = "limit"
         return res
 
     # 两种回执都没读到：申请已经点下去了，保守按已发送记录，另存现场
@@ -329,8 +463,13 @@ def apply_one(code: str, friend_names: set[str] | None = None) -> dict:
 
 def print_status(targets, hist):
     done = sum(1 for c in targets if "sent" in hist.get(c, []))
-    started = [c for c in targets if c not in [] and "started" in hist.get(c, [])]
-    started = [c for c in started if "sent" not in hist[c]]
+    # 「中断待确认」只算那些点了申請却没有任何后续回执的：
+    # 有 duplicate / already_friend 的说明流程走完了，不该再报待确认。
+    settled = {"sent", "duplicate", "already_friend", "not_found", "invalid"}
+    started = [
+        c for c in targets
+        if "started" in hist.get(c, []) and not (settled & set(hist[c]))
+    ]
     nf = [c for c in targets if hist.get(c) and hist[c][-1] == "not_found"]
     inv = [c for c in targets if hist.get(c) and hist[c][-1] == "invalid"]
     dup = [c for c in targets if "duplicate" in hist.get(c, []) and "sent" not in hist.get(c, [])]
@@ -396,6 +535,8 @@ def run(limit: int | None = None, include_started: bool = False) -> None:
             print("    -> 这个代码之前申请过，游戏拒绝重发", flush=True)
         elif st == "invalid":
             print("    -> 代码不存在（游戏提示輸入不正確）", flush=True)
+        elif st == "limit":
+            print("    -> 好友或申请数量已达上限，停止本批", flush=True)
         elif st == "not_found":
             print("    -> 查无此人", flush=True)
         elif st == "lost":
@@ -404,6 +545,9 @@ def run(limit: int | None = None, include_started: bool = False) -> None:
             print("    -> 失败", flush=True)
         stats[st] = stats.get(st, 0) + 1
         record(code, st, {"name": res["name"]} if res["name"] else None)
+        if st == "limit":
+            print("\n游戏不让再加了，剩下的代码留到下次。", flush=True)
+            break
         if st == "lost":
             if p.force_restart():
                 ensure_add_page()
@@ -411,7 +555,7 @@ def run(limit: int | None = None, include_started: bool = False) -> None:
 
     label = {"sent": "已送出", "already_friend": "已是好友",
              "duplicate": "游戏说已申请过", "not_found": "查无此人",
-             "invalid": "代码不存在",
+             "invalid": "代码不存在", "limit": "数量上限",
              "error": "失败", "lost": "页面丢失"}
     print("\n" + "=" * 60)
     for k, n in stats.items():

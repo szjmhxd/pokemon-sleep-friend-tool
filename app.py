@@ -45,7 +45,7 @@ def ask(prompt: str, default: str = "") -> str:
 
 
 def ensure_game() -> bool:
-    """确保游戏在前台，并且能截到图。"""
+    """确保设备上装了游戏、游戏在前台，并且能截到图。"""
     print("检查设备…", flush=True)
     try:
         out = p.shell("echo ok")
@@ -56,7 +56,14 @@ def ensure_game() -> bool:
     if "ok" not in out:
         print("adb 无响应，重新插拔或 adb connect 之后跑 python env.py")
         return False
-    print(f"设备     {p.serial()}")
+    print(f"设备     {p.serial()}", flush=True)
+    p.calibrate()
+
+    if not p.installed():
+        print(f"这台设备上没有装 Pokémon Sleep（{p.PKG}）。")
+        print("换一台装好游戏的设备：菜单里选 4 重新选设备。")
+        return False
+
     if not p.ensure_front():
         print("游戏不在前台，正在冷启动（约 40 秒）…", flush=True)
         if not p.force_restart():
@@ -67,7 +74,7 @@ def ensure_game() -> bool:
 
 
 def boot() -> bool:
-    """启动前的环境自检：adb 有没有、设备连没连。"""
+    """启动前的环境自检：adb 有没有、用哪台设备、那台设备装没装游戏。"""
     print()
     hr("=")
     print("  环境自检")
@@ -75,6 +82,10 @@ def boot() -> bool:
     if not env.ensure():
         print("\nadb 或设备没准备好。按上面的提示弄好后重新运行本程序。")
         return False
+    try:
+        p.calibrate()
+    except Exception as e:
+        print(f"读设备分辨率失败（不影响使用）：{e}")
     return True
 
 
@@ -272,6 +283,20 @@ def opt_records() -> None:
 
 
 def main() -> None:
+    try:
+        _main()
+    except KeyboardInterrupt:
+        # Ctrl+C 不该甩一屏 traceback：adb 调用会在这里抛出，
+        # 打断点可能正好落在 subprocess 里，只提示一句就退出。
+        print("\n\n已中断。已写入的记录不会丢（data/sent.jsonl）。")
+    except Exception:
+        import traceback
+
+        traceback.print_exc()
+        print("\n出错了。完整日志：data/logs/latest.log")
+
+
+def _main() -> None:
     interactive = len(sys.argv) == 1
 
     if not interactive:
@@ -298,11 +323,14 @@ def main() -> None:
         print()
         hr("=")
         print("  Pokémon Sleep 好友工具")
-        print(f"  设备 {p.serial()}   adb {env.ADB}")
+        model = env.load_config().get("model") or ""
+        print(f"  设备 {p.serial()}  {model}")
+        print(f"  adb  {env.ADB}")
         hr("=")
         print("  1  清理 7 天以上未登录的好友")
         print("  2  批量发送好友申请")
         print("  3  记录管理（清记录以重新申请）")
+        print("  4  换设备（重新选择）")
         print("  0  退出")
         hr()
         c = ask("请选择: ")
@@ -315,6 +343,9 @@ def main() -> None:
             opt_apply()
         elif c == "3":
             opt_records()
+        elif c == "4":
+            if env.ensure():
+                print(f"已切换到 {p.serial()}")
         elif c in ("0", "q", "exit"):
             print("再见")
             return

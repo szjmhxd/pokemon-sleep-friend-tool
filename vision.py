@@ -38,7 +38,6 @@ _NORM = str.maketrans(
         "機": "机",
         "遺": "遗",
         "傳": "传",
-        "送": "送",
         "刪": "删",
         "從": "从",
         "關": "关",
@@ -46,8 +45,40 @@ _NORM = str.maketrans(
         "確": "确",
         "認": "认",
         "：": ":",
+        # 游戏字体偏繁体，OCR 输出繁简不定，逐字匹配必须先把两边都归一。
+        # 下面这些是实际踩到过的：同一句「輸入研究者代碼」，一次读成简体、
+        # 一次读成「輸入研究者代碼」，正则只写一种就永远漏。
+        "輸": "输",
+        "讀": "读",
+        "選": "选",
+        "開": "开",
+        "尋": "寻",
+        "戶": "户",
+        "資": "资",
+        "設": "设",
+        "點": "点",
+        "擊": "击",
+        "個": "个",
+        "這": "这",
+        "於": "于",
+        "時": "时",
+        "間": "间",
+        "們": "们",
+        "與": "与",
+        "隊": "队",
+        "復": "复",
+        "製": "制",
+        "請": "请",
+        # OCR 字形误认（同一处的字被读错，靠字面匹配救回来）
+        "翰": "输",
+        "傅": "传",
+        "懿": "认",
+        "碓": "确",
+        "餐": "资",
+        "尸": "户",
     }
 )
+
 
 _engine = None
 
@@ -105,6 +136,20 @@ def read(s: p.Shot | None = None, save_fail: str | None = None) -> list[Item]:
     return items
 
 
+def read_text(s: p.Shot, vx0, vy0, vx1, vy1) -> str:
+    """只 OCR 一小块区域，返回拼起来的一行字。
+
+    整屏 OCR 会把背景里的东西也读进来——「您的研究者代碼 1280-7564-4597」
+    就在输入弹窗后面，按「屏上任何 12 位数字」去找输入内容会永远读到自己的
+    代码。所以读输入框必须限定在输入框那一块像素里。
+    """
+    import numpy as np
+
+    crop = s.crop_rgb(vx0, vy0, vx1, vy1)
+    out, _ = engine()(np.asarray(crop.convert("RGB")))
+    return "".join(t for _b, t, _sc in (out or [])).strip()
+
+
 def find(items: list[Item], *pats: str, min_score: float = 0.45) -> Item | None:
     """按顺序找第一个命中。pats 里可以用正则或普通字面量。
 
@@ -123,6 +168,29 @@ def find(items: list[Item], *pats: str, min_score: float = 0.45) -> Item | None:
 def find_all(items: list[Item], *pats: str, min_score: float = 0.45) -> list[Item]:
     rx = re.compile("|".join(pats), re.I)
     return [it for it in items if it.score >= min_score and rx.search(it.norm)]
+
+
+def _pairs(s: str) -> set[str]:
+    return {s[i : i + 2] for i in range(len(s) - 1)} or {s}
+
+
+def find_fuzzy(items: list[Item], target: str, min_ratio: float = 0.5,
+               min_score: float = 0.45) -> Item | None:
+    """按相邻两字的重合度找文字，容忍 OCR 认错一两个字。
+
+    这是给「按标签点名某个按钮」用的：正则要求一字不差，而 OCR 会把
+    「輸入研究者代碼」读成「翰入研究者代」、「搜尋」读成「搜用尸」。
+    """
+    want = _pairs(norm(target))
+    best, best_r = None, 0.0
+    for it in items:
+        if it.score < min_score:
+            continue
+        got = _pairs(it.norm)
+        r = len(want & got) / len(want)
+        if r > best_r:
+            best, best_r = it, r
+    return best if best_r >= min_ratio else None
 
 
 def tap_item(it: Item, what: str = "") -> None:
@@ -156,17 +224,26 @@ KIND_LABEL = {
     "community": "社群研究",
     "friends": "好友名单",
     "add": "追加好友",
+    "add_dialog": "输入代码弹窗",
     "dialog": "弹窗",
     "other": "未知页面",
 }
 
 
 def kind(items: list[Item] | None = None) -> str:
-    """认当前页面：home / community / friends / add / other"""
+    """认当前页面：home / community / friends / add / add_dialog / other"""
     items = items or read()
     # 弹窗（传送结果、输入错误、确认框）会盖住整页，先认它
     if find(items, r"^ok$|^OK$") and find(items, r"成功|错误|申請|申请|取消|确认|確認"):
         return "dialog"
+    # 输入弹窗叠在追加好友页上，页面标题还在，所以必须排在 add 前面。
+    # 认它靠「研究者代碼」标签 + 取消按钮：标签 OCR 时常掉最后一个字
+    # （「研究者代」），逐字正则会漏，这里用两字重合度兜住。
+    if find(items, r"^取消$") and (
+        find_fuzzy(items, "研究者代碼", min_ratio=0.5)
+        or find(items, r"輸入?代[码碼]|请输入代")
+    ):
+        return "add_dialog"
     if find(items, r"等待同意") and find(items, r"好友名"):
         return "friends"
     if find(items, r"输入研究者代码") or (

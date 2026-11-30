@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -35,6 +36,29 @@ TPL_DIR = os.path.join(HERE, "templates")
 SHOT_DIR = os.path.join(HERE, "shots")
 os.makedirs(TPL_DIR, exist_ok=True)
 os.makedirs(SHOT_DIR, exist_ok=True)
+
+# ---------------------------------------------------------------- 分辨率校准
+#
+# 所有坐标都按「视图坐标 500x1088」写，内部乘 NATIVE/VIEW 换成物理像素。
+# NATIVE 默认取当初标定用的 1220x2656，启动时按设备实际分辨率改一次，
+# 这样换一台不同分辨率的手机，坐标仍然落在同一个相对位置。
+
+_calibrated = False
+
+
+def calibrate(force: bool = False) -> tuple[int, int]:
+    global NATIVE_W, NATIVE_H, _calibrated
+    if _calibrated and not force:
+        return NATIVE_W, NATIVE_H
+    out = adb("shell", "wm size")
+    sizes = re.findall(r"(\d+)x(\d+)", out)
+    if sizes:
+        w, h = (int(v) for v in sizes[-1])
+        if (w, h) != (NATIVE_W, NATIVE_H):
+            NATIVE_W, NATIVE_H = w, h
+            log(f"设备分辨率 {w}x{h}（标定用的是 1220x2656，模板会按比例缩放）")
+    _calibrated = True
+    return NATIVE_W, NATIVE_H
 
 # ---------------------------------------------------------------- adb 封装
 
@@ -181,6 +205,13 @@ def load_tpl(name: str) -> tuple[np.ndarray, tuple[int, int, int, int]]:
     with open(os.path.join(TPL_DIR, name + ".json"), "r", encoding="utf-8") as f:
         meta = json.load(f)
     img = Image.open(os.path.join(TPL_DIR, name + ".png")).convert("L")
+    vx0, vy0, vx1, vy1 = meta["box"]
+    # 模板是按 1220x2656 截的；换了分辨率就把模板缩放到当前设备对应尺寸，
+    # 否则 cand.shape != tpl.shape，匹配永远返回 None。
+    want_w = int(round((vx1 - vx0) * NATIVE_W / VIEW_W))
+    want_h = int(round((vy1 - vy0) * NATIVE_H / VIEW_H))
+    if want_w > 0 and want_h > 0 and img.size != (want_w, want_h):
+        img = img.resize((want_w, want_h), Image.LANCZOS)
     return np.asarray(img, dtype=np.float32), tuple(meta["box"])
 
 
@@ -245,6 +276,11 @@ def on_home(s: Shot | None = None) -> bool:
 def ensure_front() -> bool:
     out = shell("dumpsys window | grep mCurrentFocus")
     return PKG in out
+
+
+def installed() -> bool:
+    """这台设备装没装游戏。没装就别往下走，否则启动等 90 秒才失败。"""
+    return "package:" in shell(f"pm path {PKG}")
 
 
 def force_restart(wait_start: int = 90, wait_home: int = 60) -> bool:

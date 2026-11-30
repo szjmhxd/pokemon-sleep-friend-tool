@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -304,40 +305,89 @@ def connect_help() -> None:
 """)
 
 
+PKG = "jp.pokemon.pokemonsleep"
+
+
+def package_installed(serial: str) -> bool:
+    out = run([ADB, "-s", serial, "shell", "pm", "path", PKG], timeout=20)
+    return "package:" in out
+
+
+def screen_size(serial: str) -> tuple[int, int] | None:
+    out = run([ADB, "-s", serial, "shell", "wm", "size"], timeout=20)
+    sizes = [tuple(int(v) for v in m) for m in re.findall(r"(\d+)x(\d+)", out)]
+    return sizes[-1] if sizes else None
+
+
+def pick_device(good: list[dict], remembered: str | None, interactive: bool) -> dict:
+    """列出所有在线设备让用户选。默认项 = 上次用过的（回车即用）。"""
+    if not interactive:
+        hit = next((r for r in good if r["serial"] == remembered), None)
+        return hit or good[0]
+
+    default = next(
+        (i for i, r in enumerate(good, 1) if r["serial"] == remembered), 1
+    )
+    print(f"\n检测到 {len(good)} 台设备：")
+    for i, r in enumerate(good, 1):
+        mark = "  ← 上次用的" if r["serial"] == remembered else ""
+        print(f"  {i}  {r['serial']:24s} {r['model'] or '-':16s}{mark}")
+
+    while True:
+        c = ask(f"用哪台？1-{len(good)}（回车用第 {default} 台）: ", str(default))
+        if c.isdigit() and 1 <= int(c) <= len(good):
+            return good[int(c) - 1]
+        print(f"  请输入 1-{len(good)} 之间的数字")
+
+
+def check_target(serial: str, interactive: bool = True) -> tuple[bool, str]:
+    """选定设备之后先验一遍：游戏装没装、分辨率对不对。
+
+    「装了」这件事必须自己确认：之前踩过在另一台没装游戏的手机上跑，
+    程序照样 force-stop、等 90 秒启动超时，报的错跟真实原因完全无关。
+    """
+    if not package_installed(serial):
+        print(f"\n这台设备（{serial}）没有装 Pokémon Sleep（{PKG}）。")
+        if not interactive:
+            return False, "目标设备上没有安装游戏"
+        print("  换个装好游戏的设备，或者先在手机上把游戏装好。")
+        return False, "目标设备上没有安装游戏"
+
+    size = screen_size(serial)
+    if size:
+        print(f"游戏     {PKG}  已安装")
+        print(f"屏幕     {size[0]}x{size[1]}")
+        if size != (1220, 2656):
+            print(f"         注意：模板是按 1220x2656 标定的，坐标会按比例换算，"
+                  f"个别步骤可能认不出来（会存现场截图）")
+    else:
+        print(f"游戏     {PKG}  已安装（读不到屏幕分辨率，按 1220x2656 处理）")
+    return True, ""
+
+
 def ensure_device(interactive: bool = True) -> str | None:
     global SERIAL
     cfg = load_config()
-    want = os.environ.get("PS_SERIAL") or cfg.get("serial")
+    remembered = os.environ.get("PS_SERIAL") or cfg.get("serial")
 
     for attempt in range(3):
         rows = list_devices()
         good = [r for r in rows if r["state"] == "device"]
 
-        if len(good) == 1:
-            SERIAL = good[0]["serial"]
-            save_config(serial=SERIAL)
-            print(f"设备     {SERIAL}  {good[0]['model']}")
-            return SERIAL
+        if good:
+            chosen = pick_device(good, remembered, interactive)
+            SERIAL = chosen["serial"]
+            save_config(serial=SERIAL, model=chosen["model"] or "")
+            print(f"设备     {SERIAL}  {chosen['model']}")
 
-        if len(good) > 1:
-            hit = next((r for r in good if r["serial"] == want), None)
-            if hit:
-                SERIAL = hit["serial"]
-                print(f"设备     {SERIAL}  {hit['model']}（config 里记的）")
+            ok, _why = check_target(SERIAL, interactive)
+            if ok:
                 return SERIAL
-            print(f"\n检测到 {len(good)} 台设备：")
-            for i, r in enumerate(good, 1):
-                print(f"  {i}  {r['serial']:24s} {r['model']}")
             if not interactive:
-                SERIAL = good[0]["serial"]
-                print(f"非交互模式，先用第一台 {SERIAL}")
-                return SERIAL
-            c = ask(f"用哪台？1-{len(good)}（回车用第 1 台）: ", "1")
-            idx = int(c) - 1 if c.isdigit() and 1 <= int(c) <= len(good) else 0
-            SERIAL = good[idx]["serial"]
-            save_config(serial=SERIAL)
-            print(f"设备     {SERIAL}  {good[idx]['model']}")
-            return SERIAL
+                return None
+            # 选错设备了，回去重选
+            remembered = None
+            continue
 
         # 没有可用设备
         bad = [r for r in rows if r["state"] != "device"]
