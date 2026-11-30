@@ -1,16 +1,20 @@
-"""批量发送好友申请
+"""发送好友申请
 
-数据来源: data/codes.json（由 fetch.sh 抓取的 fcswap 页面解析而来）
+数据来源: data/codes.json（由 fetch.sh 从 fcswap 解析）
 
-单条流程（全部走视图坐标，见 psleep.py 的坐标说明）:
-    輸入研究者代碼 -> 输入 12 位数字 -> 確定 -> 搜尋 -> 申請 -> 傳送成功 OK
+单条链路:
+    追加好友 -> 輸入研究者代碼 -> 输入 12 位 -> 確定 -> 搜尋
+    -> （OCR 读结果页上的名字，已在好友名单就跳过） -> 申請 -> 傳送成功 OK
 
-设计要点
---------
-1. 每条申请结束都校验是否回到「用戶資訊＆追加好友」页，回不去就先按返回，
-   再不行就冷启动重进（确定性入口）。
-2. 输入框是逐字符输入的：安卓的 input text 一次性发 12 位会掉字。
-3. 结果全部落到 data/sent.jsonl，支持断点续跑。
+关于「已经申请过」的判断
+------------------------
+游戏的搜索结果页对「已申请过」和「没申请过」完全一样，都显示「申請」按钮，
+没有任何状态提示，所以重复申请的防线只有两条：
+
+1. data/sent.jsonl   本地流水，sent / started 一律跳过；
+2. data/friends.json 好友名单快照，结果页读到的名字命中就跳过（对方已通过）。
+
+第 2 条需要先跑一次菜单 1 的扫描（或 `python friends.py scan`）。
 """
 
 from __future__ import annotations
@@ -18,32 +22,34 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import sys
 import time
 
+import friends as fr
 import psleep as p
+import vision as v
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CODES = os.path.join(HERE, "data", "codes.json")
 LOG = os.path.join(HERE, "data", "sent.jsonl")
 
-# --- 坐标（视图 500x1088），全部实测过
+MAX_ERROR_RETRY = 2
+
+# 弹窗内的固定坐标（视图坐标 500x1088）。这几个位置逐帧稳定。
 XY = {
-    "btn_enter_code": (250, 782),   # 追加好友 -> 輸入研究者代碼
-    "field": (250, 536),            # 彈窗輸入框
-    "btn_confirm": (431, 622),      # 键盘弹起时的「確定」
-    "btn_search": (357, 655),       # 「搜尋」
-    "btn_apply": (401, 533),        # 搜尋結果的「申請」
-    "btn_close": (250, 662),        # 搜尋結果的「關閉」
-    "btn_ok": (247, 614),           # 通用 OK
+    "field": (242, 534),     # 彈窗輸入框
+    "confirm": (435, 624),   # 键盘弹起时的「確定」
+    "search": (357, 655),    # 「搜尋」（OCR 常读丢，所以写死）
+    "apply": (401, 533),     # 搜尋結果的「申請」
+    "close": (250, 662),     # 搜尋結果的「關閉」
 }
 
 
-def load_history() -> dict[str, list[str]]:
-    """code -> 依次出现过的状态列表。
+# ---------------------------------------------------------------- 记录
 
-    started 是「即将点申請」的预写记录，sent 是确认成功。
-    """
+
+def load_history() -> dict[str, list[str]]:
     hist: dict[str, list[str]] = {}
     if os.path.exists(LOG):
         with open(LOG, "r", encoding="utf-8") as f:
@@ -70,90 +76,17 @@ def record(code: str, status: str, extra: dict | None = None):
     p.log(f"记录 {code} -> {status}")
 
 
-def type_code(code: str) -> None:
-    """逐字符输入。input text 连发会掉字符，中间加 220ms 间隔。"""
-    digits = code.replace("-", "")
-    assert len(digits) == 12, code
-    cmd = "; ".join(f"input text {d}; sleep 0.22" for d in digits)
-    p.shell(cmd)
+SKIP_LABEL = {
+    "sent": "已发过",
+    "started": "已发过（上次中断）",
+    "not_found": "查无此人",
+    "already_friend": "已是好友",
+    "error": "失败过",
+}
 
 
-def on_add_page(s=None) -> bool:
-    s = s or p.shot()
-    return p.find("add_page", s, span=30, threshold=6) is not None
-
-
-def back_to_add_page(tries: int = 4) -> bool:
-    for _ in range(tries):
-        if on_add_page():
-            return True
-        p.key(4)  # BACK
-        time.sleep(1.2)
-    return False
-
-
-def apply_one(code: str) -> str:
-    """发一条申请，返回 status: sent / not_found / error / lost"""
-    if not on_add_page():
-        if not back_to_add_page():
-            return "lost"
-
-    p.tap(*XY["btn_enter_code"], what="輸入研究者代碼")
-    time.sleep(1.7)
-    p.tap(*XY["field"], what="輸入框")
-    time.sleep(1.2)
-    type_code(code)
-    time.sleep(0.5)
-    p.tap(*XY["btn_confirm"], what="確定")
-    time.sleep(1.4)
-
-    # 確認后弹窗应回到常规态（搜尋按钮可见）。若键盘还挡着就再点一次確定
-    s = p.shot()
-    if p.find("btn_search_tpl", s, span=10, threshold=6) is None:
-        p.tap(*XY["btn_confirm"], what="確定重试")
-        time.sleep(1.4)
-        s = p.shot()
-
-    p.tap(*XY["btn_search"], what="搜尋")
-    time.sleep(2.8)
-
-    s = p.shot()
-    if p.find("apply_btn", s, span=24, threshold=8):
-        # 点「申請」之前先把意图落盘：万一进程在这一步被 kill，
-        # 下次启动就知道这条可能已经发出去了，不会盲目重发。
-        record(code, "started")
-        p.tap(*XY["btn_apply"], what="申請")
-        time.sleep(2.4)
-        s2 = p.shot()
-        if p.find("ok_btn", s2, span=40, threshold=8):
-            p.tap(*XY["btn_ok"], what="OK 傳送成功")
-            time.sleep(1.2)
-        return "sent"
-
-    if p.find("btn_search_tpl", s, span=10, threshold=6):
-        # 搜尋没执行，弹窗还在，关掉避免卡住
-        p.tap(*XY["btn_close"], what="關閉")
-        time.sleep(1.2)
-        return "error"
-
-    p.tap(*XY["btn_close"], what="關閉")
-    time.sleep(1.2)
-    return "not_found"
-
-
-MAX_ERROR_RETRY = 2
-
-
-def build_todo(targets: list[str], hist: dict[str, list[str]],
-               include_started: bool = False) -> tuple[list[str], dict[str, str]]:
-    """按历史记录决定这一轮要发哪些。
-
-    sent / started 都视为已处理（started 保守跳过，避免重复申请）；
-    not_found 说明代码在游戏里查不到人，重试无意义，跳过；
-    error 允许再试 MAX_ERROR_RETRY 次。
-    """
-    todo: list[str] = []
-    skipped: dict[str, str] = {}
+def build_todo(targets, hist, include_started=False):
+    todo, skipped = [], {}
     for c in targets:
         st = hist.get(c, [])
         if not st:
@@ -161,95 +94,225 @@ def build_todo(targets: list[str], hist: dict[str, list[str]],
             continue
         if "sent" in st:
             skipped[c] = "sent"
+        elif "already_friend" in st:
+            skipped[c] = "already_friend"
         elif "started" in st:
             if include_started:
                 todo.append(c)
             else:
-                skipped[c] = "started（中断，需人工确认）"
+                skipped[c] = "started"
         elif st[-1] == "not_found":
-            skipped[c] = "not_found（查无此人）"
+            skipped[c] = "not_found"
         elif st.count("error") >= MAX_ERROR_RETRY:
-            skipped[c] = f"error（已重试 {st.count('error')} 次）"
+            skipped[c] = "error"
         else:
             todo.append(c)
     return todo, skipped
 
 
-def print_status(targets: list[str], hist: dict[str, list[str]]) -> None:
-    done = [c for c in targets if "sent" in hist.get(c, [])]
-    started = [c for c in targets if c not in done and "started" in hist.get(c, [])]
-    err = [c for c in targets if "error" in hist.get(c, []) and c not in done]
-    nf = [c for c in targets if hist.get(c, []) and hist[c][-1] == "not_found"]
+# ---------------------------------------------------------------- 页面导航
+
+
+def on_add_page(items=None) -> bool:
+    items = items or v.read()
+    return v.find(items, r"^输入研究者代码$") is not None
+
+
+def ensure_add_page() -> bool:
+    """从任意界面走到「用戶資訊＆追加好友」页。"""
+    items = v.read()
+    if v.find(items, r"^输入研究者代码$"):
+        p.log("已在追加好友页")
+        return True
+
+    if not fr.goto_community():
+        p.log("进不到社群研究页")
+        return False
+
+    for _ in range(3):
+        # 右上角两个图标：左边是「追加好友」，右边是「好友名單」
+        p.tap(365, 113, what="追加好友图标")
+        time.sleep(2.4)
+        if on_add_page():
+            p.log("已进入追加好友页")
+            return True
+        fr.goto_community()
+    p.log("进不到追加好友页")
+    return False
+
+
+def type_code(code: str) -> None:
+    """逐字符输入。input text 一次发 12 位会掉字符。"""
+    digits = re.sub(r"\D", "", code)
+    p.shell("; ".join(f"input text {d}; sleep 0.2" for d in digits))
+
+
+# ---------------------------------------------------------------- 单条申请
+
+
+def read_result_card(items=None):
+    """从搜索结果页读出 (名字, 等级)。没有卡片返回 (None, '')。"""
+    items = items or v.read()
+    level, name = "", None
+    for it in items:
+        t = v.norm(it.text)
+        if 110 < it.vx < 330 and 480 < it.vy < 545 and re.fullmatch(r"\d{1,3}", t):
+            level = t
+        if 110 < it.vx < 330 and 530 < it.vy < 600 and it.score >= 0.5:
+            if not re.fullmatch(r"[\d\s]+", t):
+                name = it.text
+    return name, level
+
+
+def apply_one(code: str, friend_names: set[str] | None = None) -> dict:
+    """发一条申请。返回 {"status": ..., "name": ...}"""
+    res = {"status": "error", "name": ""}
+    if not on_add_page():
+        if not ensure_add_page():
+            res["status"] = "lost"
+            return res
+
+    v.tap_text([r"^输入研究者代码$"], what="輸入研究者代碼", retries=2)
+    time.sleep(1.4)
+    p.tap(*XY["field"], what="输入框")
+    time.sleep(1.2)
+    p.shell("input keyevent " + " ".join(["67"] * 16))
+    time.sleep(0.3)
+    type_code(code)
+    time.sleep(0.6)
+    p.tap(*XY["confirm"], what="確定")
+    time.sleep(1.6)
+    p.tap(*XY["search"], what="搜尋")
+    time.sleep(3.4)
+
+    s = p.shot()
+    name, level = read_result_card(v.read(s))
+    res["name"] = name or ""
+    can_apply = p.find("apply_btn", s, span=24, threshold=8) is not None
+
+    if not can_apply and not name:
+        p.tap(*XY["close"], what="關閉")
+        time.sleep(1.4)
+        res["status"] = "not_found"
+        return res
+
+    if name and friend_names and v.norm(name) in friend_names:
+        p.log(f"结果页名字 {name} 已在好友名单，跳过")
+        p.tap(*XY["close"], what="關閉")
+        time.sleep(1.4)
+        res["status"] = "already_friend"
+        return res
+
+    record(code, "started")  # 点申請之前先落盘
+    p.tap(*XY["apply"], what="申請")
+    time.sleep(2.6)
+
+    s2 = p.shot()
+    ok = v.find(v.read(s2), r"^ok$")
+    if ok:
+        v.tap_item(ok, "OK 傳送成功")
+        time.sleep(1.4)
+    res["status"] = "sent"
+    return res
+
+
+# ---------------------------------------------------------------- 流程
+
+
+def print_status(targets, hist):
+    done = sum(1 for c in targets if "sent" in hist.get(c, []))
+    started = [c for c in targets if c not in [] and "started" in hist.get(c, [])]
+    started = [c for c in started if "sent" not in hist[c]]
+    nf = [c for c in targets if hist.get(c) and hist[c][-1] == "not_found"]
     rest = [c for c in targets if not hist.get(c)]
     print(f"目标总数 {len(targets)}")
-    print(f"  已发送 sent      {len(done)}")
-    print(f"  中断待确认 started {len(started)}   {started if started else ''}")
-    print(f"  失败 error       {len(err)}   {err if err else ''}")
-    print(f"  查无此人 not_found {len(nf)}   {nf if nf else ''}")
-    print(f"  未处理           {len(rest)}")
+    print(f"  已发送 sent        {done}")
+    print(f"  中断待确认 started  {len(started)}  {started if started else ''}")
+    print(f"  查无此人 not_found  {len(nf)}")
+    print(f"  未处理              {len(rest)}")
 
 
-def main(argv):
-    limit = None
-    start = 0
-    include_started = "--include-started" in argv
-    for i, a in enumerate(argv):
-        if a == "--limit":
-            limit = int(argv[i + 1])
-        if a == "--start":
-            start = int(argv[i + 1])
-
+def run(limit: int | None = None, include_started: bool = False) -> None:
     with open(CODES, "r", encoding="utf-8") as f:
         data = json.load(f)
     targets = data["targets"]
     hist = load_history()
-
-    if "--status" in argv:
-        print_status(targets, hist)
-        return
-
-    log_path = p.init_log("run")
-    p.log(f"日志: {log_path}")
-
     todo, skipped = build_todo(targets, hist, include_started)
-    if start:
-        todo = todo[start:]
+
+    print()
+    print("=" * 60)
+    print(f"代码来源  {data.get('source', 'https://www.fcswap.com/game/pokemon-sleep/')}")
+    print(f"抓取时间  {data.get('fetched_at', '-')}")
+    print(f"解析到    {len(targets)} 条（已排除自己的代码）")
+    print(f"本地已发  {sum(1 for c in targets if 'sent' in hist.get(c, []))} 条")
+    if skipped:
+        reasons: dict[str, int] = {}
+        for why in skipped.values():
+            reasons[why] = reasons.get(why, 0) + 1
+        detail = "、".join(f"{SKIP_LABEL.get(k, k)} {n}" for k, n in reasons.items())
+        print(f"跳过      {len(skipped)} 条（{detail}）")
+    print(f"待申请    {len(todo)} 条")
+    print("=" * 60)
+    p.log(f"待申请 {len(todo)} 条，跳过 {len(skipped)} 条")
+
+    if not todo:
+        print("\n没有待申请的代码。想重发就去菜单 3 清掉对应记录。")
+        return
     if limit:
         todo = todo[:limit]
 
-    n_sent = sum(1 for c in targets if "sent" in hist.get(c, []))
-    p.log(f"待处理 {len(todo)} 条（已发送 {n_sent}，跳过 {len(skipped)}）")
+    names = fr.load_names()
+    if names:
+        p.log(f"好友名单 {len(names)} 个名字，用于跳过已通过申请的搜索结果")
+    else:
+        p.log("没有好友名单快照，无法按名字排除已是好友的人（跑一次菜单 1 生成）")
+
     stats: dict[str, int] = {}
     for i, code in enumerate(todo, 1):
-        p.log(f"--- [{i}/{len(todo)}] {code}")
+        print(f"\n[{i}/{len(todo)}] 申请 {code}  ...", flush=True)
         try:
-            status = apply_one(code)
-        except Exception as e:  # 单条异常不影响整体
+            res = apply_one(code, names)
+        except Exception as e:
             p.log(f"异常 {code}: {e}")
-            status = "error"
-        stats[status] = stats.get(status, 0) + 1
-        record(code, status)
-        if status == "lost":
-            p.log("丢失页面，冷启动重进")
+            res = {"status": "error", "name": ""}
+        st = res["status"]
+        if st == "sent":
+            print(f"    -> 已送出 {res['name']}", flush=True)
+        elif st == "already_friend":
+            print(f"    -> 已是好友，跳过 {res['name']}", flush=True)
+        elif st == "not_found":
+            print("    -> 查无此人", flush=True)
+        elif st == "lost":
+            print("    -> 页面丢失，冷启动重进", flush=True)
+        else:
+            print("    -> 失败", flush=True)
+        stats[st] = stats.get(st, 0) + 1
+        record(code, st, {"name": res["name"]} if res["name"] else None)
+        if st == "lost":
             if p.force_restart():
-                # 回到 新增好友 页
-                navigate_to_add_page()
-        time.sleep(random.uniform(0.6, 1.4))
+                ensure_add_page()
+        time.sleep(random.uniform(0.6, 1.2))
 
-    p.log(f"完成: {stats}")
+    label = {"sent": "已送出", "already_friend": "已是好友",
+             "not_found": "查无此人", "error": "失败", "lost": "页面丢失"}
+    print("\n" + "=" * 60)
+    for k, n in stats.items():
+        print(f"  {label.get(k, k):8s} {n} 条")
+    print("=" * 60)
 
 
-def navigate_to_add_page() -> bool:
-    """从主页走到 用戶資訊＆追加好友 页。"""
-    if p.on_home():
-        p.tap(*p.HOME_MENU, what="選單")
-        time.sleep(2.4)
-        p.tap(*p.MENU_COMMUNITY, what="社群研究")
-        time.sleep(2.6)
-        p.tap(*p.COMM_ADD_FRIEND, what="新增好友")
-        time.sleep(2.4)
-        return on_add_page()
-    return False
+def main(argv):
+    limit = None
+    for i, a in enumerate(argv):
+        if a == "--limit":
+            limit = int(argv[i + 1])
+    if "--status" in argv:
+        with open(CODES, "r", encoding="utf-8") as f:
+            targets = json.load(f)["targets"]
+        print_status(targets, load_history())
+        return
+    p.init_log("apply")
+    run(limit=limit, include_started="--include-started" in argv)
 
 
 if __name__ == "__main__":
