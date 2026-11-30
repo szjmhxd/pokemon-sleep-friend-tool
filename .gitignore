@@ -18,3 +18,9 @@ data/sent.jsonl
 .workbuddy/
 probe_*.py
 probe_*.png
+# 打码前的原图，含他人昵称和本人好友码，绝不入库
+docs/.orig/
+build/
+dist/
+build.log
+*.spec.bak

@@ -20,12 +20,13 @@ import os
 import re
 import time
 
+import paths as _paths
 import psleep as p
 import vision as v
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-FRIENDS = os.path.join(HERE, "data", "friends.json")
-DELETED = os.path.join(HERE, "data", "deleted.jsonl")
+HERE = _paths.BASE
+FRIENDS = os.path.join(_paths.DATA_DIR, "friends.json")
+DELETED = os.path.join(_paths.DATA_DIR, "deleted.jsonl")
 
 # 「狀態」按钮中心相对状态文字的纵向偏移（物理像素，实测 107）
 BUTTON_DY = 107

@@ -31,11 +31,14 @@ ACTIVITY = "jp.pokemon.pokemonsleep/.commonutility.UnityPlayerActivity"
 VIEW_W, VIEW_H = 500, 1088
 NATIVE_W, NATIVE_H = 1220, 2656
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-TPL_DIR = os.path.join(HERE, "templates")
-SHOT_DIR = os.path.join(HERE, "shots")
+import paths as _paths
+
+TPL_DIR = _paths.TPL_DIR
+SHOT_DIR = _paths.SHOT_DIR
+LOG_DIR = os.path.join(_paths.DATA_DIR, "logs")
 os.makedirs(TPL_DIR, exist_ok=True)
 os.makedirs(SHOT_DIR, exist_ok=True)
+os.makedirs(LOG_DIR, exist_ok=True)
 
 # ---------------------------------------------------------------- 分辨率校准
 #
@@ -161,9 +164,6 @@ def text(s: str):
 # 每行同时写屏幕、data/logs/latest.log（覆盖，方便 tail -f）和带时间戳的归档。
 # 用行缓冲，进程被 kill 也不会把最后几行吞在缓冲区里。
 
-LOG_DIR = os.path.join(HERE, "data", "logs")
-os.makedirs(LOG_DIR, exist_ok=True)
-
 _log_files: list = []
 
 
@@ -283,6 +283,64 @@ def installed() -> bool:
     return "package:" in shell(f"pm path {PKG}")
 
 
+def wake() -> bool:
+    """点亮屏幕并解锁。返回屏幕是否已经亮着。
+
+    手机放久了会 Dozing + 锁屏，这时 am start 拉起来的游戏被锁屏盖住，
+    截图全黑，OCR 一个字都读不到，表现就是「启动超时 / 找不到开始按钮」。
+    所以动游戏之前先把屏幕点亮、上滑解开。
+    """
+    out = shell("dumpsys power | grep mWakefulness=")
+    awake = "Awake" in out
+    if not awake:
+        log("屏幕熄灭，先唤醒")
+        key(224)  # KEYCODE_WAKEUP
+        time.sleep(1.0)
+    # 锁屏上滑 + 菜单键，两步都用不报错的方式发
+    for _ in range(2):
+        focus = shell("dumpsys window | grep mCurrentFocus")
+        if "NotificationShade" not in focus and "StatusBar" not in focus:
+            return True
+        shell("input swipe 610 2100 610 800 200")
+        time.sleep(0.9)
+        key(82)  # KEYCODE_MENU，普通锁屏会直接解开
+        time.sleep(0.9)
+    focus = shell("dumpsys window | grep mCurrentFocus")
+    ok = "NotificationShade" not in focus
+    if not ok:
+        log("锁屏没解开，可能设了密码")
+    return ok
+
+
+def keyguard_locked() -> bool:
+    return "isKeyguardShowing=true" in shell("dumpsys window | grep isKeyguardShowing")
+
+
+def shot_black(s: "Shot | None" = None) -> bool:
+    """整屏全黑：锁屏（安全锁）时 screencap 就是纯黑，OCR 一个字都读不到。"""
+    import numpy as np
+
+    s = s or shot()
+    return float(np.asarray(s.img.convert("L")).mean()) < 1.0
+
+
+def wait_unlock(timeout: int = 90) -> bool:
+    """等用户解锁。锁屏是安全锁时程序没法代劳，只能提示并等。"""
+    if not keyguard_locked() and not shot_black():
+        return True
+    print("\n手机锁屏了，screencap 出来是纯黑，读不到任何界面。", flush=True)
+    print("请在手机上解锁（有密码/图案的话程序解不开），解锁后会自动继续…", flush=True)
+    print("想让屏幕一直亮着：adb shell svc power stayon usb", flush=True)
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        time.sleep(3)
+        if not keyguard_locked() and not shot_black():
+            log("已解锁")
+            return True
+    print("等超时了，还是锁着。", flush=True)
+    return False
+
+
 def force_restart(wait_start: int = 90, wait_home: int = 60) -> bool:
     """确定性入口：杀掉进程重新进游戏，直到出现主页。
 
@@ -290,6 +348,10 @@ def force_restart(wait_start: int = 90, wait_home: int = 60) -> bool:
     2. 重新拉起，等"點擊來開始"
     3. 点开始，等主页
     """
+    wake()
+    if not wait_unlock():
+        log("设备一直锁着，放弃本次启动")
+        return False
     log("force-stop 游戏")
     shell(f"am force-stop {PKG}")
     time.sleep(1.5)

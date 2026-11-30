@@ -24,8 +24,10 @@ import sys
 import time
 import zipfile
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-CONFIG = os.path.join(HERE, "config.json")
+import paths as _paths
+
+HERE = _paths.BASE
+CONFIG = _paths.CONFIG
 DL_DIR_DEFAULT = os.path.join(os.path.expanduser("~"), "platform-tools")
 
 # 三个源都可用，按顺序试；googledownloads.cn 是国内官方镜像

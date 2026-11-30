@@ -23,16 +23,18 @@ import json
 import os
 import random
 import re
+import shutil
 import sys
 import time
 
+import paths as _paths
 import friends as fr
 import psleep as p
 import vision as v
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-CODES = os.path.join(HERE, "data", "codes.json")
-LOG = os.path.join(HERE, "data", "sent.jsonl")
+HERE = _paths.BASE
+CODES = os.path.join(_paths.DATA_DIR, "codes.json")
+LOG = os.path.join(_paths.DATA_DIR, "sent.jsonl")
 
 MAX_ERROR_RETRY = 2
 
@@ -484,6 +486,25 @@ def print_status(targets, hist):
 
 
 def run(limit: int | None = None, include_started: bool = False) -> None:
+    if not os.path.exists(CODES):
+        # exe 里带了一份初始清单（抓取时间的快照），第一次运行铺到 data/ 下
+        seed = _paths.resource("data", "codes.json")
+        if os.path.exists(seed) and os.path.abspath(seed) != os.path.abspath(CODES):
+            try:
+                os.makedirs(os.path.dirname(CODES), exist_ok=True)
+                shutil.copy2(seed, CODES)
+                print(f"已从内置清单生成 {CODES}")
+            except OSError as e:
+                print(f"内置清单复制失败：{e}")
+
+    if not os.path.exists(CODES):
+        print(f"\n找不到 {CODES}")
+        print("它是待申请的好友代码清单。仓库里的 data/codes.json 可以直接下载来用，")
+        print("也可以用自己的代码跑 fetch.sh 生成，格式：")
+        print('  {"targets": ["1234-5678-9012", "1111-2222-3333"]}')
+        print(f"放到这里：{CODES}")
+        return
+
     with open(CODES, "r", encoding="utf-8") as f:
         data = json.load(f)
     targets = data["targets"]

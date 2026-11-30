@@ -17,11 +17,12 @@ import time
 
 import add_friends as af
 import env
+import paths as _paths
 import friends as fr
 import psleep as p
 import vision as v
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = _paths.BASE
 SENT = af.LOG
 
 
@@ -296,7 +297,33 @@ def main() -> None:
         print("\n出错了。完整日志：data/logs/latest.log")
 
 
+def selftest() -> int:
+    """自检：不碰设备，只验证 OCR 引擎在打包后的 exe 里能不能跑起来。"""
+    import numpy as np
+    from PIL import Image
+
+    sample = _paths.resource("assets", "selftest.png")
+    print(f"样本      {sample}")
+    if not os.path.exists(sample):
+        print("找不到自检图，exe 可能没打包完全")
+        return 2
+    img = Image.open(sample).convert("RGB")
+    out, _ = v.engine()(np.asarray(img))
+    texts = [t for _b, t, _s in (out or [])]
+    print(f"OCR       认出 {len(texts)} 块文字")
+    for t in texts[:8]:
+        print(f"          {t}")
+    if len(texts) < 5:
+        print("\n自检失败：OCR 模型没加载起来")
+        return 1
+    print("\n自检通过：OCR 可用")
+    return 0
+
+
 def _main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] in ("--selftest", "-t"):
+        sys.exit(selftest())
+
     interactive = len(sys.argv) == 1
 
     if not interactive:
