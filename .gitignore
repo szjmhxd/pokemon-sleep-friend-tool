@@ -7,3 +7,7 @@ data/logs/
 data/*.log
 __pycache__/
 *.pyc
+# 好友名单与删除记录含他人昵称，不入公开仓库
+data/friends.json
+data/deleted.jsonl
+data/*.bak
